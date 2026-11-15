@@ -4,7 +4,7 @@
 
 ## 文件位置与命名
 
-- 落盘：`~/.agents/skills/persona-studio/panels/<audience-slug>.json`
+- 落盘：`~/.taxue/panels/<audience-slug>.json`（与 `taxue-industry/SKILL.md` 一致；走 vault 入口时改为 entries 解析）
 - slug 规则：小写字母 + 连字符（如 `gen-z-gamers`、`saas-procurement`）
 
 ## 顶层结构

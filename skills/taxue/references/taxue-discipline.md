@@ -74,7 +74,7 @@
 - 本质洞察（taxue-insight）
 - 决策求解（taxue-solve）
 - 商业判断（taxue-diagnosis）
-- 深度研究（argo research / rw-research）
+- 深度研究（argo research）
 
 ### 操作场景（不需要替代解释，避免噪音）
 - 工具配置 / 代码报错 / 操作步骤 / 数据查询

@@ -177,4 +177,4 @@ review_date: {复盘日期}
 
 ---
 
-*taxue-state v4.1.1 — 状态存档 + 笔记归档 · save/restore/decide · 归档配置按需加载 · 反模式防护*
+*taxue-state v4.1.0 — 状态存档 + 笔记归档 · save/restore/decide · 归档配置按需加载 · 反模式防护*
