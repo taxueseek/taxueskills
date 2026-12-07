@@ -1,254 +1,137 @@
 #!/usr/bin/env python3
-"""
-taxue-memory.py — 踏雪决策记忆系统
+"""taxue-memory.py — 踏雪决策记忆与到期复盘销账系统（合并原 review_due.py）。"""
 
-记录 taxue 每次决策（子 skill 使用、收束结论），存为 JSONL 格式，
-支持独立查询、趋势分析；export 可导出通用摘要 JSONL。
-
-用法:
-  python3 taxue-memory.py record --skill solve --query "创业方向" --note "推荐先做行业调研"
-  python3 taxue-memory.py query --skill solve                    # 查某技能历史
-  python3 taxue-memory.py query --recent 5                       # 最近 5 条
-  python3 taxue-memory.py query --search "创业"                  # 关键词搜索
-  python3 taxue-memory.py stats                                  # 统计概览
-  python3 taxue-memory.py export --since 2026-07-01              # 导出通用摘要
-
-存储位置: ~/.taxue/decisions.jsonl
-"""
-
-from _common import read_json, read_text, json_out
-import argparse
-import json
-import os
-import re
-import sys
-import time
-from datetime import datetime, timezone
+from __future__ import annotations
+import argparse, json, sys
+from collections import Counter
+from datetime import date, datetime, timezone
 from pathlib import Path
+from _common import json_out
 
 TAXUE_DIR = Path.home() / ".taxue"
 DECISIONS_PATH = TAXUE_DIR / "decisions.jsonl"
+PREDICTIONS_PATH = TAXUE_DIR / "content_predictions.jsonl"
 
-# ── 记录 ──
 
-
-def record_decision(skill, query, outcome_note, satisfaction="", context=""):
-    """记录一条 taxue 决策到 JSONL."""
+def record_decision(skill: str, query: str, outcome_note: str, satisfaction: str = "", context: str = "") -> dict:
     TAXUE_DIR.mkdir(parents=True, exist_ok=True)
     entry = {
-        "type": "taxue_decision",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "skill": skill,
-        "query": query[:500],
-        "outcome": outcome_note[:500],
-        "satisfaction": satisfaction,
-        "context": context[:200] if context else "",
-        "session_source": "taxue",
+        "type": "taxue_decision", "timestamp": datetime.now(timezone.utc).isoformat(),
+        "skill": skill, "query": query[:500], "outcome": outcome_note[:500],
+        "satisfaction": satisfaction, "context": context[:200] if context else "", "session_source": "taxue",
     }
-    with open(DECISIONS_PATH, "a", encoding="utf-8") as f:
+    with DECISIONS_PATH.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
 
 
-# ── 查询 ──
-
-
-def _iter_decisions(path=None):
-    """Yield parsed decision entries, newest first."""
-    path = path or DECISIONS_PATH
-    if not path.exists():
+def _iter_decisions(path: Path | None = None):
+    p = path or DECISIONS_PATH
+    if not p.exists():
         return
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
+    for line in reversed(p.read_text(encoding="utf-8", errors="replace").splitlines()):
+        if not (s := line.strip()):
             continue
         try:
-            yield json.loads(line)
+            yield json.loads(s)
         except json.JSONDecodeError:
             continue
 
 
-def query_by_skill(skill, limit=10):
-    """按子 skill 名查询历史决策."""
-    results = []
-    for entry in _iter_decisions():
-        if entry.get("skill") == skill:
-            results.append(entry)
-            if len(results) >= limit:
-                break
-    return results
-
-
-def query_recent(limit=5):
-    """最近 N 条决策."""
-    results = []
-    for entry in _iter_decisions():
-        results.append(entry)
-        if len(results) >= limit:
+def query_decisions(*, skill: str = "", search: str = "", since: str = "", limit: int = 10, path: Path | None = None) -> list[dict]:
+    kw, out = search.lower(), []
+    for e in _iter_decisions(path):
+        if (skill and e.get("skill") != skill) or (since and e.get("timestamp", "") < since):
+            continue
+        if kw and kw not in f"{e.get('query', '')} {e.get('outcome', '')}".lower():
+            continue
+        out.append(e)
+        if limit and len(out) >= limit:
             break
-    return results
+    return out
 
 
-def query_by_keyword(keyword, limit=10):
-    """关键词搜索（query/outcome 字段）。"""
-    kw = keyword.lower()
-    results = []
-    for entry in _iter_decisions():
-        text = (entry.get("query", "") + " " + entry.get("outcome", "")).lower()
-        if kw in text:
-            results.append(entry)
-            if len(results) >= limit:
-                break
-    return results
+query_by_skill = lambda skill, limit=10: query_decisions(skill=skill, limit=limit)
+query_recent = lambda limit=5: query_decisions(limit=limit)
+query_by_keyword = lambda keyword, limit=10: query_decisions(search=keyword, limit=limit)
+query_by_timerange = lambda since, until=None: [
+    e for e in query_decisions(since=since, limit=0) if until is None or e.get("timestamp", "") <= until
+]
 
 
-def query_by_timerange(since, until=None):
-    """按时间范围查询."""
-    results = []
-    for entry in _iter_decisions():
-        ts = entry.get("timestamp", "")
-        if ts >= since:
-            if until is None or ts <= until:
-                results.append(entry)
-    return results
-
-
-# ── 统计 ──
-
-
-def compute_stats():
-    """统计：总决策数、按技能分布、按日趋势."""
-    total = 0
-    by_skill = {}
-    by_date = {}
-    for entry in _iter_decisions():
+def compute_stats(path: Path | None = None) -> dict:
+    by_skill, by_date, total = Counter(), Counter(), 0
+    for e in _iter_decisions(path):
         total += 1
-        skill = entry.get("skill", "unknown")
-        by_skill[skill] = by_skill.get(skill, 0) + 1
-        date = entry.get("timestamp", "")[:10]
-        if date:
-            by_date[date] = by_date.get(date, 0) + 1
-    return {
-        "total": total,
-        "by_skill": dict(sorted(by_skill.items(), key=lambda x: -x[1])),
-        "by_date": dict(sorted(by_date.items())),
-    }
+        by_skill[e.get("skill", "unknown")] += 1
+        if d := e.get("timestamp", "")[:10]:
+            by_date[d] += 1
+    return {"total": total, "by_skill": dict(by_skill.most_common()), "by_date": dict(sorted(by_date.items()))}
 
 
-# ── 导出（通用摘要 JSONL）──
+def export_for_sd(since: str = "", path: Path | None = None) -> None:
+    for e in query_decisions(since=since, limit=0, path=path):
+        print(json.dumps({
+            "_type": "taxue_decision_summary", "query_intent": e.get("query", "")[:100],
+            "analysis": f"决策: {e.get('skill', '')} | 结果: {e.get('outcome', '')[:200]}",
+            "timestamp": e.get("timestamp", ""), "memory_tier": "periodic",
+        }, ensure_ascii=False))
 
 
-def export_for_sd(since=""):
-    """导出为通用决策摘要 JSONL（一行一条）。"""
-    entries = list(_iter_decisions())
-    if since:
-        entries = [e for e in entries if e.get("timestamp", "") >= since]
-
-    for entry in entries:
-        summary = json.dumps(
-            {
-                "_type": "taxue_decision_summary",
-                "query_intent": entry.get("query", "")[:100],
-                "analysis": "决策: %s | 结果: %s" % (
-                    entry.get("skill", ""),
-                    entry.get("outcome", "")[:200],
-                ),
-                "timestamp": entry.get("timestamp", ""),
-                "memory_tier": "periodic",
-            },
-            ensure_ascii=False,
-        )
-        print(summary)
+def find_due(files: tuple[Path, ...] | None = None, show_all: bool = False, today: date | None = None) -> list[dict]:
+    """扫描 decisions.jsonl 与 content_predictions.jsonl 的未销账到期复盘项。"""
+    today = today or date.today()
+    recs = [e for p in (files or (DECISIONS_PATH, PREDICTIONS_PATH)) for e in _iter_decisions(p)]
+    rec_key = lambda r: next((str(r[k]).strip() for k in ("query", "title") if isinstance(r.get(k), str) and r[k].strip()), None)
+    closed = {k for r in recs if r.get("status") == "closed" and (k := rec_key(r))}
+    picked = []
+    for r in recs:
+        k, rd = rec_key(r), r.get("review_date")
+        if not k or k in closed or not isinstance(rd, str):
+            continue
+        try:
+            d = date.fromisoformat(rd.strip()[:10])
+        except ValueError:
+            continue
+        if show_all or d <= today:
+            picked.append({"key": k, "review_date": d.isoformat(), "overdue_days": (today - d).days,
+                           "type": r.get("type", "?"), "prediction": str(r.get("prediction", ""))[:120]})
+    return sorted(picked, key=lambda x: x["review_date"])
 
 
-# ── CLI ──
+def main() -> int:
+    ap = argparse.ArgumentParser(description="踏雪决策记忆与复盘系统")
+    sub = ap.add_subparsers(dest="cmd")
 
-
-def main():
-    parser = argparse.ArgumentParser(description="踏雪决策记忆系统")
-    sub = parser.add_subparsers(dest="cmd")
-
-    # record
     r = sub.add_parser("record", help="记录一条决策")
-    r.add_argument("--skill", required=True)
-    r.add_argument("--query", default="")
-    r.add_argument("--note", default="", dest="outcome_note")
-    r.add_argument("--satisfaction", default="")
-    r.add_argument("--context", default="")
+    r.add_argument("--skill", required=True); r.add_argument("--query", default="")
+    r.add_argument("--note", default="", dest="outcome_note"); r.add_argument("--satisfaction", default=""); r.add_argument("--context", default="")
 
-    # query
     q = sub.add_parser("query", help="查询决策历史")
-    q.add_argument("--skill", default="")
-    q.add_argument("--recent", type=int, default=0)
-    q.add_argument("--search", default="")
-    q.add_argument("--since", default="")
-    q.add_argument("--limit", type=int, default=10)
+    q.add_argument("--skill", default=""); q.add_argument("--recent", type=int, default=0)
+    q.add_argument("--search", default=""); q.add_argument("--since", default=""); q.add_argument("--limit", type=int, default=10)
 
-    # stats
     sub.add_parser("stats", help="统计概览")
+    e = sub.add_parser("export", help="导出通用摘要 JSONL"); e.add_argument("--since", default="")
+    d = sub.add_parser("due", help="检查到期未复盘决策与内容预测")
+    d.add_argument("--all", action="store_true", help="含未到期项")
+    d.add_argument("--file", nargs="+", type=Path, default=None)
 
-    # export
-    e = sub.add_parser("export", help="导出通用摘要 JSONL")
-    e.add_argument("--since", default="")
-
-    args = parser.parse_args()
-
+    args = ap.parse_args()
     if args.cmd == "record":
-        entry = record_decision(
-            skill=args.skill,
-            query=args.query,
-            outcome_note=args.outcome_note,
-            satisfaction=args.satisfaction,
-            context=args.context,
-        )
-        print("[taxue-memory] 已记录: %s → %s" % (args.skill, entry["timestamp"]))
-        return
-
-    if args.cmd == "query":
-        if args.recent:
-            results = query_recent(limit=args.recent)
-        elif args.skill:
-            results = query_by_skill(args.skill, limit=args.limit)
-        elif args.search:
-            results = query_by_keyword(args.search, limit=args.limit)
-        elif args.since:
-            results = query_by_timerange(args.since)
-        else:
-            results = query_recent(limit=args.limit)
-
-        if not results:
-            print("(无匹配决策记录)")
-            return
-        for r in results:
-            ts = r.get("timestamp", "?")[:19]
-            skill = r.get("skill", "?")
-            query = r.get("query", "")[:60]
-            note = r.get("outcome", "")[:80]
-            print("  [%s] %s: %s" % (ts, skill, query))
-            if note:
-                print("         → %s" % note)
-        return
-
-    if args.cmd == "stats":
-        s = compute_stats()
-        print("taxue 决策记忆统计")
-        print("  总决策数: %s" % s["total"])
-        print("  按技能分布:")
-        for skill, count in s["by_skill"].items():
-            bar = "█" * count
-            print("    %-15s %3d %s" % (skill, count, bar))
-        print("  按日期:")
-        for date, count in s["by_date"].items():
-            print("    %s: %d" % (date, count))
-        return
-
-    if args.cmd == "export":
-        export_for_sd(since=args.since)
-        return
-
-    parser.print_help()
+        json_out(record_decision(args.skill, args.query, args.outcome_note, args.satisfaction, args.context))
+    elif args.cmd == "query":
+        json_out(query_decisions(skill=args.skill, search=args.search, since=args.since, limit=args.recent or args.limit))
+    elif args.cmd == "stats":
+        json_out(compute_stats())
+    elif args.cmd == "export":
+        export_for_sd(args.since)
+    elif args.cmd == "due":
+        json_out(find_due(tuple(args.file) if args.file else None, show_all=args.all))
+    else:
+        ap.print_help(); return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

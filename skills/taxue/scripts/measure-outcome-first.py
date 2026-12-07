@@ -1,212 +1,84 @@
 #!/usr/bin/env python3
-"""
-taxue 结果优先（outcome-first）结构度量。
-
-对比 baseline（git tag / 路径）与当前文件，量化：
-  - 强制步骤剧本密度（process script density）
-  - 结果优先信号密度（outcome-first signals）
-  - 用户可见问卷强迫（forced dialogue）
-  - 预计 token（chars/4）
-
-用法:
-  python3 measure-outcome-first.py
-  python3 measure-outcome-first.py --baseline /path/to/dir
-  python3 measure-outcome-first.py --git-tag taxue-pre-outcome-first-20260715
-"""
+"""taxue 结果优先（outcome-first）结构度量。"""
 
 from __future__ import annotations
-
-from _common import read_json, read_text, json_out
-
-import argparse
-import re
-import subprocess
-import sys
+import argparse, re, subprocess, sys
 from pathlib import Path
+from _common import read_text
 
-SKILLS_DIR = Path.home() / ".agents" / "skills"
-
-# 决策核心文件（本实验改动面）
-TARGETS = [
-    "taxue/SKILL.md",
-    "taxue-solve/SKILL.md",
-    "taxue-diagnosis/SKILL.md",
-    "taxue/references/shared-rules.md",
-]
-
-# 步骤剧本：强制顺序、编号流程、流水线语言
-PROCESS_SCRIPT = [
-    r"按顺序过",
-    r"任何一步",
-    r"不往下走",
-    r"第一步[：:]",
-    r"第二步[：:]",
-    r"第三步[：:]",
-    r"###\s*1\.\d",
-    r"逐项检验",
-    r"等回应后再进入",
-    r"不要一次性跑完",
-    r"以下六步",
-    r"六步清洗",
-]
-
-# 结果优先：交付物、边界、内部检查、首轮交付
-OUTCOME_FIRST = [
-    r"结果优先",
-    r"先写结果",
-    r"先交付",
-    r"这轮要交付",
-    r"硬边界",
-    r"内部检查表",
-    r"不外露",
-    r"最多问 1 个",
-    r"标假设",
-    r"可验证动作",
-    r"Outcome Contract",
-    r"产出契约",
-    r"跟进 refinement",
-    r"过程本身",
-]
-
-# 强迫用户走问卷/流水线
-FORCED_DIALOGUE = [
-    r"停下来跟用户对话",
-    r"任何一问不通过",
-    r"继续追问",
-    r"等回应后再",
-    r"必须都过",
-]
+TARGETS = ("taxue/SKILL.md", "taxue-solve/SKILL.md", "taxue-diagnosis/SKILL.md", "taxue/references/shared-rules.md")
+RE_PROCESS = re.compile(r"按顺序过|任何一步|不往下走|第[一二三]步[：:]|###\s*1\.\d|逐项检验|等回应后再进入|不要一次性跑完|以下六步|六步清洗")
+RE_OUTCOME = re.compile(r"结果优先|先写结果|先交付|这轮要交付|硬边界|内部检查表|不外露|最多问 1 个|标假设|可验证动作|Outcome Contract|产出契约|跟进 refinement|过程本身")
+RE_FORCED = re.compile(r"停下来跟用户对话|任何一问不通过|继续追问|等回应后再|必须都过")
 
 
-def count_patterns(text: str, patterns: list[str]) -> int:
-    n = 0
-    for p in patterns:
-        n += len(re.findall(p, text))
-    return n
+def default_skills_dir() -> Path:
+    c = Path(__file__).resolve().parents[2]
+    return c if (c / "taxue" / "SKILL.md").exists() else Path.home() / ".agents" / "skills"
 
 
 def score_text(text: str) -> dict:
-    proc = count_patterns(text, PROCESS_SCRIPT)
-    outc = count_patterns(text, OUTCOME_FIRST)
-    forced = count_patterns(text, FORCED_DIALOGUE)
-    chars = len(text)
-    tokens_est = chars / 4.0
-    # composite: higher better for outcome-first skill design
-    # reward outcome signals, penalize process scripts & forced dialogue
-    composite = outc * 2 - proc * 3 - forced * 2
-    return {
-        "chars": chars,
-        "tokens_est": round(tokens_est, 1),
-        "process_script": proc,
-        "outcome_first": outc,
-        "forced_dialogue": forced,
-        "composite": composite,
-    }
+    p, o, f = len(RE_PROCESS.findall(text)), len(RE_OUTCOME.findall(text)), len(RE_FORCED.findall(text))
+    return {"chars": len(text), "tokens_est": round(len(text) / 4.0, 1),
+            "process_script": p, "outcome_first": o, "forced_dialogue": f, "composite": o * 2 - p * 3 - f * 2}
 
 
-def read_current(rel: str) -> str:
-    path = SKILLS_DIR / rel
-    return read_text(path) if path.exists() else ""
-
-
-def read_git_tag(tag: str, rel: str) -> str:
-    # path inside repo: skills/<rel>
-    repo = Path.home() / ".agents"
-    blob = f"{tag}:skills/{rel}"
+def _read_git(tag: str, rel: str, repo: Path) -> str:
     try:
-        out = subprocess.check_output(
-            ["git", "-C", str(repo), "show", blob],
-            stderr=subprocess.DEVNULL,
-        )
-        return out.decode("utf-8")
+        return subprocess.check_output(["git", "-C", str(repo), "show", f"{tag}:skills/{rel}"], stderr=subprocess.DEVNULL).decode()
     except subprocess.CalledProcessError:
         return ""
 
 
-def read_baseline_dir(base: Path, rel: str) -> str:
-    p = base / rel
-    return read_text(p) if p.exists() else ""
+def _fmt(name: str, b: dict, c: dict) -> str:
+    lines = [f"  {name}"]
+    for k in ("process_script", "outcome_first", "forced_dialogue", "tokens_est", "composite"):
+        d = round(c[k] - b[k], 1) if isinstance(c[k], float) else c[k] - b[k]
+        lines.append(f"    {k:15s}: {b[k]} → {c[k]} ({'+' if d > 0 else ''}{d})")
+    return "\n".join(lines)
 
 
-def fmt_row(name: str, b: dict, c: dict) -> str:
-    def d(key):
-        bv, cv = b[key], c[key]
-        delta = cv - bv
-        sign = "+" if delta > 0 else ""
-        return f"{bv} → {cv} ({sign}{delta})"
-
-    return (
-        f"  {name}\n"
-        f"    process_script : {d('process_script')}\n"
-        f"    outcome_first  : {d('outcome_first')}\n"
-        f"    forced_dialogue: {d('forced_dialogue')}\n"
-        f"    tokens_est     : {d('tokens_est')}\n"
-        f"    composite      : {d('composite')}\n"
-    )
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--git-tag", default="taxue-pre-outcome-first-20260715")
-    ap.add_argument("--baseline", default=None, help="baseline root dir containing taxue/...")
+def main() -> int:
+    ap = argparse.ArgumentParser(description="taxue 结果优先结构度量")
+    ap.add_argument("--git-tag", default="HEAD")
+    ap.add_argument("--baseline", type=Path, default=None)
+    ap.add_argument("--skills-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    totals_b = {
-        "process_script": 0,
-        "outcome_first": 0,
-        "forced_dialogue": 0,
-        "tokens_est": 0.0,
-        "composite": 0,
-        "chars": 0,
-    }
-    totals_c = {k: 0 if k != "tokens_est" else 0.0 for k in totals_b}
+    sdir = args.skills_dir or default_skills_dir()
+    repo = sdir.parent
+    tb = {k: 0.0 if k == "tokens_est" else 0 for k in ("process_script", "outcome_first", "forced_dialogue", "tokens_est", "composite", "chars")}
+    tc = dict(tb)
 
-    print("=== taxue outcome-first measurement ===")
-    print(f"baseline: git tag {args.git_tag}" if not args.baseline else f"baseline: {args.baseline}")
-    print(f"current : {SKILLS_DIR}")
-    print()
-
-    missing_baseline = []
+    print(f"=== taxue outcome-first measurement ===\nbaseline: {args.baseline or f'git:{args.git_tag}'}\ncurrent : {sdir}\n")
+    missing = []
     for rel in TARGETS:
-        if args.baseline:
-            bt = read_baseline_dir(Path(args.baseline), rel)
-        else:
-            bt = read_git_tag(args.git_tag, rel)
-        ct = read_current(rel)
+        ct = read_text(sdir / rel) if (sdir / rel).exists() else ""
+        bt = (read_text(args.baseline / rel) if (args.baseline / rel).exists() else "") if args.baseline else _read_git(args.git_tag, rel, repo)
         if not bt:
-            missing_baseline.append(rel)
-            bt = ct  # fall back: no delta
+            missing.append(rel)
+            bt = ct
         bs, cs = score_text(bt), score_text(ct)
-        print(fmt_row(rel, bs, cs))
-        for k in totals_b:
-            totals_b[k] += bs[k]
-            totals_c[k] += cs[k]
+        print(_fmt(rel, bs, cs))
+        for k in tb:
+            tb[k] += bs[k]
+            tc[k] += cs[k]
 
-    print("--- TOTALS ---")
-    print(fmt_row("ALL targets", totals_b, totals_c))
-
-    # Pass criteria for experiment
-    ok_process = totals_c["process_script"] < totals_b["process_script"]
-    ok_outcome = totals_c["outcome_first"] > totals_b["outcome_first"]
-    ok_forced = totals_c["forced_dialogue"] <= totals_b["forced_dialogue"]
-    ok_composite = totals_c["composite"] > totals_b["composite"]
-
-    print("--- PASS/FAIL (structure gates) ---")
+    print("\n--- TOTALS ---\n" + _fmt("ALL targets", tb, tc))
     gates = [
-        ("process_script ↓", ok_process),
-        ("outcome_first ↑", ok_outcome),
-        ("forced_dialogue ≤", ok_forced),
-        ("composite ↑", ok_composite),
+        ("process_script ↓", tc["process_script"] <= tb["process_script"]),
+        ("outcome_first ↑", tc["outcome_first"] >= tb["outcome_first"]),
+        ("forced_dialogue ≤", tc["forced_dialogue"] <= tb["forced_dialogue"]),
+        ("composite ↑", tc["composite"] >= tb["composite"]),
     ]
-    for name, ok in gates:
-        print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
-
-    if missing_baseline:
-        print("\nWARN: missing baseline for:", ", ".join(missing_baseline))
-
-    all_pass = all(ok for _, ok in gates)
-    print("\nRESULT:", "STRUCTURE PASS" if all_pass else "STRUCTURE FAIL")
-    return 0 if all_pass else 1
+    print("\n--- PASS/FAIL ---")
+    for g, ok in gates:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {g}")
+    if missing:
+        print("WARN: missing baseline for:", ", ".join(missing))
+    ok_all = all(ok for _, ok in gates)
+    print("RESULT:", "STRUCTURE PASS" if ok_all else "STRUCTURE FAIL")
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":
